@@ -4,6 +4,8 @@ import getpass
 import os
 import queue
 import re
+import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -181,10 +183,463 @@ def convert_coral_csv_to_xlsx(csv_path: Path, output_dir: Path, start_date: str,
 
 CORAL_API_BASE_URL = "https://servicescoral.aluguefoco.com.br"
 CORAL_REPORT_KEY = "finance-brokers-efficiency"
+HUMAN_CHECK_AUTH_TIMEOUT_SECONDS = 300
+
+_JWT_PATTERN = re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
+
+_INSTALL_AUTH_CAPTURE_JS = """
+(() => {
+  if (window.__focoAuthCaptureInstalled) return;
+  window.__focoAuthCaptureInstalled = true;
+  window.__focoCapturedToken = null;
+  const jwtRe = /eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}/;
+
+  const inspectValue = (val) => {
+    if (!val || window.__focoCapturedToken) return;
+    const text = typeof val === 'string' ? val : JSON.stringify(val);
+    const match = text && text.match(jwtRe);
+    if (match) window.__focoCapturedToken = match[0];
+  };
+
+  if (window.fetch) {
+    const origFetch = window.fetch;
+    window.fetch = function(input, init) {
+      try {
+        const hdrs = init && init.headers;
+        if (hdrs) {
+          if (typeof hdrs.get === 'function') inspectValue(hdrs.get('Authorization') || hdrs.get('authorization'));
+          else inspectValue(hdrs.Authorization || hdrs.authorization);
+        }
+      } catch (e) {}
+      return origFetch.apply(this, arguments).then((resp) => {
+        try {
+          const url = typeof input === 'string' ? input : (input && input.url) || '';
+          if (url.includes('/api/auth/login') && resp && resp.ok) {
+            resp.clone().text().then(inspectValue).catch(() => {});
+          }
+        } catch (e) {}
+        return resp;
+      });
+    };
+  }
+
+  const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
+    try {
+      if (String(name || '').toLowerCase() === 'authorization') inspectValue(value);
+    } catch (e) {}
+    return origSetHeader.apply(this, arguments);
+  };
+
+  const origOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(method, url) {
+    this.__focoUrl = String(url || '');
+    return origOpen.apply(this, arguments);
+  };
+
+  const origSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.send = function() {
+    this.addEventListener('load', function() {
+      try {
+        if ((this.__focoUrl || '').includes('/api/auth/login') && this.status >= 200 && this.status < 300) {
+          inspectValue(this.responseText);
+        }
+      } catch (e) {}
+    });
+    return origSend.apply(this, arguments);
+  };
+})();
+"""
+
+_READ_CAPTURED_TOKEN_JS = """
+return (() => {
+  const cleanToken = (val) => {
+    if (typeof val !== 'string') return null;
+    const t = val.trim().replace(/^Bearer\\s+/i, '').trim();
+    return t.length >= 8 ? t : null;
+  };
+  if (window.__focoCapturedToken) {
+    const t = cleanToken(String(window.__focoCapturedToken));
+    if (t) return t;
+  }
+  try {
+    const rawUser = window.localStorage && window.localStorage.getItem('user');
+    if (rawUser) {
+      const parsedUser = JSON.parse(rawUser);
+      if (parsedUser && typeof parsedUser.token === 'string') {
+        const t = cleanToken(parsedUser.token);
+        if (t) return t;
+      }
+    }
+  } catch (e) {}
+  const jwtRe = /eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}/;
+  const extractFromObj = (obj) => {
+    if (!obj || typeof obj !== 'object') return null;
+    for (const [k, v] of Object.entries(obj)) {
+      if (typeof v === 'string') {
+        const m = v.match(jwtRe);
+        if (m) return m[0];
+        if (/token|jwt|bearer/i.test(k)) {
+          const t = cleanToken(v);
+          if (t) return t;
+        }
+      } else if (v && typeof v === 'object') {
+        const nested = extractFromObj(v);
+        if (nested) return nested;
+      }
+    }
+    return null;
+  };
+  const stores = [window.localStorage, window.sessionStorage];
+  for (const store of stores) {
+    try {
+      for (let i = 0; i < store.length; i++) {
+        const key = String(store.key(i) || '');
+        const val = store.getItem(key);
+        if (!val) continue;
+        const m = String(val).match(jwtRe);
+        if (m) return m[0];
+        if (/token|auth|session|user|coral/i.test(key)) {
+          try {
+            const parsed = JSON.parse(val);
+            const found = extractFromObj(parsed);
+            if (found) return found;
+          } catch (e) {
+            if (/token/i.test(key)) {
+              const t = cleanToken(val.replace(/^"|"$/g, ''));
+              if (t) return t;
+            }
+          }
+        }
+      }
+    } catch (e) {}
+  }
+  return null;
+})();
+"""
+
+_CAPTURE_BEARER_HEADER_JS = """
+(() => {
+  if (window.__focoBearerHookInstalled) return;
+  window.__focoBearerHookInstalled = true;
+  window.__focoCapturedToken = window.__focoCapturedToken || null;
+  window.__focoSeenHeaders = window.__focoSeenHeaders || [];
+  const jwtRe = /eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}/;
+  const saveAuth = (name, val) => {
+    try {
+      if (name && window.__focoSeenHeaders.indexOf(String(name)) === -1 && window.__focoSeenHeaders.length < 30) {
+        window.__focoSeenHeaders.push(String(name));
+      }
+    } catch (e) {}
+    if (!val || window.__focoCapturedToken) return;
+    const text = String(val).trim();
+    const jm = text.match(jwtRe);
+    if (jm) {
+      window.__focoCapturedToken = jm[0];
+      return;
+    }
+    if (/auth|token/i.test(String(name || '')) || /^Bearer\\s+/i.test(text)) {
+      const token = text.replace(/^Bearer\\s+/i, '').trim();
+      if (token.length >= 8) {
+        window.__focoCapturedToken = token;
+      }
+    }
+  };
+  if (window.fetch) {
+    const origFetch = window.fetch;
+    window.fetch = function(input, init) {
+      try {
+        const h = init && init.headers;
+        if (h) {
+          if (typeof h.forEach === 'function') h.forEach((v, k) => saveAuth(k, v));
+          else if (Array.isArray(h)) h.forEach((p) => p && saveAuth(p[0], p[1]));
+          else Object.entries(h).forEach(([k, v]) => saveAuth(k, v));
+        }
+      } catch (e) {}
+      return origFetch.apply(this, arguments);
+    };
+  }
+  const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
+    saveAuth(name, value);
+    return origSetHeader.apply(this, arguments);
+  };
+})();
+"""
 
 
 class ReportCancelled(Exception):
     pass
+
+
+def _is_human_check_response(response) -> bool:
+    if getattr(response, "status_code", None) != 403:
+        return False
+    try:
+        payload = response.json()
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(data, dict) and str(data.get("code", "")).strip() == "HumanCheckRequired":
+            return True
+    except Exception:
+        pass
+    try:
+        text = getattr(response, "text", "") or ""
+        if "HumanCheckRequired" in text or "Human verification required" in text:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _find_local_browser_executable() -> str:
+    candidates = [
+        os.path.join(os.environ.get("PROGRAMFILES", ""), "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(os.environ.get("PROGRAMFILES(X86)", ""), "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(os.environ.get("PROGRAMFILES(X86)", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
+        os.path.join(os.environ.get("PROGRAMFILES", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
+    ]
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    raise RuntimeError("Google Chrome ou Microsoft Edge nao encontrado neste computador.")
+
+
+def _find_free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def authenticate_coral_in_browser(
+    *,
+    login: str | None = None,
+    password: str | None = None,
+    log=lambda message: None,
+    should_stop=lambda: False,
+    timeout_seconds: int = HUMAN_CHECK_AUTH_TIMEOUT_SECONDS,
+) -> dict[str, object]:
+    """Abre o Chrome real do Windows (sem Selenium/chromedriver durante o login) para o operador
+    fazer o login normalmente no Coral; assim que sair da tela /login, captura o token Bearer
+    e cookies da sessao autenticada e fecha o navegador."""
+    try:
+        from selenium import webdriver
+        from selenium.webdriver.chrome.options import Options as ChromeOptions
+    except ImportError as exc:
+        raise RuntimeError(
+            "Selenium nao disponivel para capturar a sessao apos o login."
+        ) from exc
+
+    browser_exe = _find_local_browser_executable()
+    debug_port = _find_free_local_port()
+    profile_dir = Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir())) / "SistemaFOCO" / "coral_browser_profile"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        browser_exe,
+        f"--remote-debugging-port={debug_port}",
+        f"--user-data-dir={profile_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--window-size=1100,820",
+        "--new-window",
+        URL_CORAL,
+    ]
+
+    log("Abrindo navegador local para login no Coral...")
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    driver = None
+    try:
+        log("Faca o login normalmente no navegador que abriu. Ele fechara automaticamente apos entrar.")
+        deadline = time.monotonic() + max(30, int(timeout_seconds))
+        logged_in_url = ""
+
+        # Aguarda o operador concluir o login sem anexar WebDriver nem injetar scripts na tela /login
+        while time.monotonic() < deadline:
+            if should_stop():
+                raise ReportCancelled("Execucao interrompida pelo usuario.")
+            if proc.poll() is not None:
+                raise RuntimeError("Navegador fechado antes da conclusao do login no Coral.")
+            try:
+                resp = requests.get(f"http://127.0.0.1:{debug_port}/json/list", timeout=1.5)
+                if resp.status_code == 200:
+                    pages = resp.json()
+                    for page in pages:
+                        if not isinstance(page, dict) or page.get("type") != "page":
+                            continue
+                        url = str(page.get("url") or "")
+                        if "coral.aluguefoco.com.br" in url.lower() and "/login" not in url.lower():
+                            logged_in_url = url
+                            break
+                    if logged_in_url:
+                        break
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+        if not logged_in_url:
+            raise RuntimeError("Tempo esgotado aguardando a conclusao do login no Coral.")
+
+        # Pequena espera para o Angular gravar o token no storage apos redirecionar
+        time.sleep(1.0)
+
+        options = ChromeOptions()
+        options.add_experimental_option("debuggerAddress", f"127.0.0.1:{debug_port}")
+        try:
+            driver = webdriver.Chrome(options=options)
+        except Exception:
+            from selenium.webdriver.chrome.service import Service as ChromeService
+            from webdriver_manager.chrome import ChromeDriverManager
+
+            driver = webdriver.Chrome(
+                service=ChromeService(ChromeDriverManager().install()),
+                options=options,
+            )
+
+        # Garante que o driver esta posicionado na aba do Coral
+        try:
+            for handle in driver.window_handles:
+                driver.switch_to.window(handle)
+                if "coral.aluguefoco.com.br" in str(driver.current_url or "").lower():
+                    break
+        except Exception:
+            pass
+
+        def _get_all_browser_cookies() -> list[dict]:
+            try:
+                res = driver.execute_cdp_cmd("Network.getAllCookies", {})
+                if isinstance(res, dict) and isinstance(res.get("cookies"), list):
+                    return res["cookies"]
+            except Exception:
+                pass
+            try:
+                return driver.get_cookies() or []
+            except Exception:
+                return []
+
+        def _extract_token_from_cookies(cookie_list) -> str | None:
+            for item in cookie_list or []:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "")
+                value = str(item.get("value") or "").strip()
+                if not value:
+                    continue
+                match = _JWT_PATTERN.search(value)
+                if match:
+                    return match.group(0)
+                if any(k in name.lower() for k in ("token", "auth", "jwt")) and len(value) > 20:
+                    return value.strip('"')
+            return None
+
+        captured_token = None
+        # 1) Tenta ler direto do storage ou cookies (todos os dominios via CDP)
+        for _ in range(5):
+            if should_stop():
+                raise ReportCancelled("Execucao interrompida pelo usuario.")
+            try:
+                raw_token = driver.execute_script(_READ_CAPTURED_TOKEN_JS)
+                if isinstance(raw_token, str) and len(raw_token.strip()) > 15:
+                    captured_token = raw_token.strip()
+                    break
+                cookie_token = _extract_token_from_cookies(_get_all_browser_cookies())
+                if cookie_token:
+                    captured_token = cookie_token
+                    break
+            except Exception:
+                pass
+            time.sleep(0.35)
+
+        # 2) Se o storage estiver criptografado/em memoria, captura o header Authorization ao abrir /relatorios ja autenticado
+        if not captured_token:
+            log("Capturando token Bearer da sessao autenticada...")
+            try:
+                driver.execute_cdp_cmd(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    {"source": _CAPTURE_BEARER_HEADER_JS},
+                )
+                driver.get(URL_RELATORIOS)
+            except Exception:
+                pass
+
+            token_deadline = time.monotonic() + 15
+            while time.monotonic() < token_deadline:
+                if should_stop():
+                    raise ReportCancelled("Execucao interrompida pelo usuario.")
+                try:
+                    raw_token = driver.execute_script(_READ_CAPTURED_TOKEN_JS)
+                    if isinstance(raw_token, str) and len(raw_token.strip()) > 15:
+                        captured_token = raw_token.strip()
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.4)
+
+        if not captured_token:
+            diag = ""
+            try:
+                user_shape = driver.execute_script("""
+                    const raw = window.localStorage ? window.localStorage.getItem('user') : null;
+                    if (!raw) return 'none';
+                    try { return 'json_keys:' + Object.keys(JSON.parse(raw)).join(','); }
+                    catch (e) { return 'str_prefix:' + String(raw).slice(0, 12) + '_len:' + String(raw).length; }
+                """)
+                seen_hdrs = driver.execute_script("return window.__focoSeenHeaders || [];") or []
+                all_ck = [f"{c.get('domain')}:{c.get('name')}" for c in _get_all_browser_cookies() if isinstance(c, dict)]
+                diag = f" (user={user_shape}; hdrs={seen_hdrs}; all_cookies={all_ck})"
+            except Exception:
+                pass
+            raise RuntimeError(f"Login detectado, mas nao foi possivel localizar o token da sessao no navegador.{diag}")
+
+        try:
+            user_agent = str(driver.execute_script("return navigator.userAgent;") or "").strip()
+        except Exception:
+            user_agent = ""
+        cookies = _get_all_browser_cookies()
+
+        log("Login no Coral confirmado! Fechando navegador e continuando via API...")
+        return {
+            "token": captured_token,
+            "user_agent": user_agent,
+            "cookies": cookies,
+        }
+    finally:
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=4)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+
+def _apply_browser_session(session, session_data: dict[str, object]) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    user_agent = str(session_data.get("user_agent") or "").strip()
+    if user_agent:
+        headers["User-Agent"] = user_agent
+    headers["Origin"] = "https://coral.aluguefoco.com.br"
+    headers["Referer"] = "https://coral.aluguefoco.com.br/"
+    cookies = session_data.get("cookies")
+    if isinstance(cookies, list) and hasattr(session, "cookies"):
+        for item in cookies:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            value = item.get("value")
+            if name and value is not None:
+                try:
+                    session.cookies.set(name, str(value), domain=item.get("domain") or ".aluguefoco.com.br")
+                except Exception:
+                    pass
+    return headers
 
 
 def report_api_params(start_date: str, end_date: str) -> dict[str, str]:
@@ -207,12 +662,13 @@ def report_api_params(start_date: str, end_date: str) -> dict[str, str]:
 
 def download_coral_report_api(start_date, end_date, download_dir, *, login=None,
                               password=None, log=lambda message: None,
-                              should_stop=lambda: False, session_factory=requests.Session):
+                              should_stop=lambda: False, session_factory=requests.Session,
+                              interactive_auth=None, session_cache: dict | None = None):
     params = report_api_params(start_date, end_date)
     def check_stop():
         if should_stop():
             raise ReportCancelled("Execucao interrompida pelo usuario.")
-    def request(session, method, path, **kwargs):
+    def raw_request(session, method, path, **kwargs):
         check_stop()
         try:
             response = session.request(method, CORAL_API_BASE_URL + path,
@@ -220,6 +676,9 @@ def download_coral_report_api(start_date, end_date, download_dir, *, login=None,
         except requests.RequestException:
             raise RuntimeError("Coral API: falha de conexao ou tempo limite; tente novamente.") from None
         check_stop()
+        return response
+    def request(session, method, path, **kwargs):
+        response = raw_request(session, method, path, **kwargs)
         if not 200 <= response.status_code < 300:
             raise RuntimeError(f"Coral API: HTTP {response.status_code} na etapa {path.split('/')[2]}.")
         return response
@@ -229,20 +688,83 @@ def download_coral_report_api(start_date, end_date, download_dir, *, login=None,
         except (ValueError, KeyError, TypeError):
             raise RuntimeError("Coral API: resposta JSON invalida ou sem data.") from None
 
-    with session_factory() as session:
+    def resolve_auth(session, force_fresh: bool = False) -> tuple[str, dict[str, str]]:
+        if not force_fresh and isinstance(session_cache, dict):
+            cached_token = session_cache.get("token")
+            if isinstance(cached_token, str) and cached_token.strip():
+                log("Coral API: reutilizando sessao autenticada em memoria.")
+                extra_headers = _apply_browser_session(session, session_cache)
+                return cached_token.strip(), extra_headers
+
         log("Coral API: autenticando.")
-        auth = json_data(request(session, "POST", "/api/auth/login",
-                                 json={"login": login if login is not None else CORAL_USERNAME,
-                                       "password": password if password is not None else CORAL_PASSWORD},
-                                 headers={"Accept": "application/json"}, timeout=(10, 30)))
-        token = auth.get("token") if isinstance(auth, dict) else None
-        if not isinstance(token, str) or not token.strip():
-            raise RuntimeError("Coral API: autenticacao nao retornou token.")
-        headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+        auth_response = raw_request(
+            session,
+            "POST",
+            "/api/auth/login",
+            json={"login": login if login is not None else CORAL_USERNAME,
+                  "password": password if password is not None else CORAL_PASSWORD},
+            headers={"Accept": "application/json"},
+            timeout=(10, 30),
+        )
+        if 200 <= auth_response.status_code < 300:
+            auth = json_data(auth_response)
+            token = auth.get("token") if isinstance(auth, dict) else None
+            if not isinstance(token, str) or not token.strip():
+                raise RuntimeError("Coral API: autenticacao nao retornou token.")
+            if isinstance(session_cache, dict):
+                session_cache.clear()
+                session_cache["token"] = token.strip()
+            return token.strip(), {}
+
+        if _is_human_check_response(auth_response) and callable(interactive_auth):
+            log("Coral API solicitou verificacao humana (CAPTCHA). Iniciando login assistido no Chrome...")
+            browser_session = interactive_auth(
+                login=login,
+                password=password,
+                log=log,
+                should_stop=should_stop,
+            )
+            token = browser_session.get("token") if isinstance(browser_session, dict) else None
+            if not isinstance(token, str) or not token.strip():
+                raise RuntimeError("Login assistido no navegador nao retornou token valido.")
+            if isinstance(session_cache, dict):
+                session_cache.clear()
+                session_cache.update(browser_session)
+            extra_headers = _apply_browser_session(session, browser_session)
+            return token.strip(), extra_headers
+
+        raise RuntimeError(f"Coral API: HTTP {auth_response.status_code} na etapa auth.")
+
+    with session_factory() as session:
+        token, extra_headers = resolve_auth(session, force_fresh=False)
+        headers = {**extra_headers, "Accept": "application/json", "Authorization": f"Bearer {token}"}
         log("Coral API: gerando relatorio Eficiência Brokers Financeiro.")
-        data = json_data(request(session, "GET",
+        gen_response = raw_request(
+            session,
+            "GET",
             f"/api/analytics/report/generate/{CORAL_REPORT_KEY}",
-            params=params, headers=headers, timeout=(10, 60)))
+            params=params,
+            headers=headers,
+            timeout=(10, 60),
+        )
+        # Se o token em cache expirou (401/403), renova sessao uma vez automaticamente
+        if gen_response.status_code in (401, 403) and isinstance(session_cache, dict) and session_cache.get("token"):
+            log("Coral API: sessao anterior expirou. Renovando autenticacao...")
+            session_cache.clear()
+            token, extra_headers = resolve_auth(session, force_fresh=True)
+            headers = {**extra_headers, "Accept": "application/json", "Authorization": f"Bearer {token}"}
+            gen_response = request(
+                session,
+                "GET",
+                f"/api/analytics/report/generate/{CORAL_REPORT_KEY}",
+                params=params,
+                headers=headers,
+                timeout=(10, 60),
+            )
+        elif not 200 <= gen_response.status_code < 300:
+            raise RuntimeError(f"Coral API: HTTP {gen_response.status_code} na etapa analytics.")
+
+        data = json_data(gen_response)
         filename = data[0] if isinstance(data, list) and data else None
         if not isinstance(filename, str) or not re.fullmatch(r"[a-zA-Z0-9._-]+\.csv", filename, re.IGNORECASE):
             raise RuntimeError("Coral API: nome do CSV ausente ou invalido.")
@@ -288,6 +810,7 @@ class RoboRelatorioCoralApp(ctk.CTk):
         self.processing_thread: threading.Thread | None = None
         self.stop_requested = False
         self.driver = None
+        self.coral_session_cache: dict[str, object] = {}
         self.download_dir = Path(tempfile.gettempdir()) / "SistemaFOCO" / "downloads_relatorio_coral"
         self.logo_image = None
 
@@ -681,8 +1204,13 @@ class RoboRelatorioCoralApp(ctk.CTk):
             self.progress_bar.set(0.22)
             self.download_dir.mkdir(parents=True, exist_ok=True)
             csv_path = download_coral_report_api(
-                self.start_date_var.get().strip(), self.end_date_var.get().strip(),
-                self.download_dir, log=self.log, should_stop=lambda: self.stop_requested,
+                self.start_date_var.get().strip(),
+                self.end_date_var.get().strip(),
+                self.download_dir,
+                log=self.log,
+                should_stop=lambda: self.stop_requested,
+                interactive_auth=authenticate_coral_in_browser,
+                session_cache=self.coral_session_cache,
             )
             self.progress_bar.set(0.82)
             result = convert_coral_csv_to_xlsx(

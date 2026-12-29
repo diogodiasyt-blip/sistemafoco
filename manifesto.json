@@ -3,22 +3,22 @@
   "cobranca": {
     "arquivo": "bot_cobranca_mensal_v1.py",
     "classe": "RoboCobrancaMensalApp",
-    "versao": "1.1.27"
+    "versao": "1.1.26"
   },
   "repasse": {
     "arquivo": "robo_repasse_v6.py",
     "classe": "AppRepasse",
-    "versao": "1.2.3"
+    "versao": "1.2.4"
   },
   "contratos": {
     "arquivo": "bot_contratos.py",
     "classe": "RoboContratosApp",
-    "versao": "1.1.2"
+    "versao": "1.1.3"
   },
   "faturamento": {
     "arquivo": "robo_faturamento_v1.py",
     "classe": "BillingApp",
-    "versao": "1.0.22",
+    "versao": "1.0.24",
     "constructor_mode": "external_process",
     "title": "Robo de Faturamento",
     "geometry": "1180x760",
@@ -42,7 +42,7 @@
   "cobranca_cartoes": {
     "arquivo": "robo_cobranca_cartoes_v1.py",
     "classe": "RoboCobrancaCartoesApp",
-    "versao": "1.0.4",
+    "versao": "1.0.5",
     "constructor_mode": "external_process",
     "title": "Robo de Cobranca de Cartoes",
     "geometry": "1120x760",
@@ -69,7 +69,7 @@
   "cobranca_pedagios": {
     "arquivo": "robo_cobranca_pedagios_v1.py",
     "classe": "RoboCobrancaPedagiosApp",
-    "versao": "1.0.24",
+    "versao": "1.0.25",
     "constructor_mode": "external_process",
     "title": "Robo de Cobranca de Pedagios",
     "geometry": "1180x780",
@@ -84,7 +84,7 @@
   "relatorio_coral": {
     "arquivo": "robo_relatorio_coral_v1.py",
     "classe": "RoboRelatorioCoralApp",
-    "versao": "1.0.2",
+    "versao": "1.0.3",
     "constructor_mode": "external_process",
     "title": "Robo de Relatorio Coral",
     "geometry": "660x470",
@@ -96,7 +96,7 @@
   "lancamentos_caixa": {
     "arquivo": "robo_lancamentos_caixa_v1.py",
     "classe": "RoboLancamentosCaixaApp",
-    "versao": "1.0.7",
+    "versao": "1.0.8",
     "constructor_mode": "external_process",
     "title": "Robo de Lancamentos de Caixa",
     "geometry": "1180x780",
@@ -108,7 +108,7 @@
   "cash_coral_portal": {
     "arquivo": "robo_cash_coral_portal_v1.py",
     "classe": "RoboCashCoralPortalApp",
-    "versao": "1.0.0",
+    "versao": "1.0.1",
     "constructor_mode": "external_process",
     "title": "Atualizar Cash Coral",
     "geometry": "760x640",
@@ -122,7 +122,7 @@
   "gerador_faturas": {
     "arquivo": "robo_gerador_faturas_v1.py",
     "classe": "RoboGeradorFaturasApp",
-    "versao": "1.4.1",
+    "versao": "1.4.2",
     "constructor_mode": "external_process",
     "title": "Gerador de Faturas FOCO",
     "geometry": "900x720",

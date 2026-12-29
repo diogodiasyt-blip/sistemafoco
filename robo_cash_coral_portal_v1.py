@@ -606,6 +606,208 @@ class PortalCaixaClient:
         return alerts
 
 
+
+# ====================== LOGIN ASSISTIDO CORAL (HUMAN CHECK) ======================
+def _coral_is_human_check_payload(parsed):
+    if not isinstance(parsed, dict):
+        return False
+    if int(parsed.get("_http_status") or 0) != 403:
+        return False
+    data = parsed.get("data")
+    if isinstance(data, dict) and str(data.get("code", "")).strip() == "HumanCheckRequired":
+        return True
+    raw_msg = str(parsed.get("message") or "") + " " + str(data or "")
+    return "HumanCheckRequired" in raw_msg or "Human verification required" in raw_msg
+
+
+def _coral_find_local_browser():
+    import os as _os
+    candidates = [
+        _os.path.join(_os.environ.get("PROGRAMFILES", ""), "Google", "Chrome", "Application", "chrome.exe"),
+        _os.path.join(_os.environ.get("PROGRAMFILES(X86)", ""), "Google", "Chrome", "Application", "chrome.exe"),
+        _os.path.join(_os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "Application", "chrome.exe"),
+        _os.path.join(_os.environ.get("PROGRAMFILES(X86)", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
+        _os.path.join(_os.environ.get("PROGRAMFILES", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
+    ]
+    for path in candidates:
+        if path and _os.path.exists(path):
+            return path
+    raise RuntimeError("Google Chrome ou Microsoft Edge nao encontrado neste computador.")
+
+
+def _coral_autenticar_navegador(log=None, should_stop=None, timeout_seconds=300, previous_token=""):
+    import json as _json
+    import os as _os
+    import socket as _socket
+    import subprocess as _subprocess
+    import tempfile as _tempfile
+    import time as _time
+    from pathlib import Path as _Path
+    from urllib.request import urlopen as _urlopen
+    from selenium import webdriver as _webdriver
+    from selenium.webdriver.chrome.options import Options as _ChromeOptions
+
+    _log = log or (lambda msg: None)
+    _stop = should_stop or (lambda: False)
+    browser_exe = _coral_find_local_browser()
+    with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        debug_port = int(s.getsockname()[1])
+
+    profile_dir = _Path(_os.environ.get("LOCALAPPDATA", _tempfile.gettempdir())) / "SistemaFOCO" / "coral_browser_profile"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        browser_exe,
+        f"--remote-debugging-port={debug_port}",
+        f"--user-data-dir={profile_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--window-size=1100,820",
+        "--new-window",
+        "https://coral.aluguefoco.com.br/login",
+    ]
+    _log("Coral API solicitou verificacao humana. Abrindo Chrome local para login...")
+    proc = _subprocess.Popen(cmd, stdout=_subprocess.DEVNULL, stderr=_subprocess.DEVNULL)
+    driver = None
+    try:
+        _log("Faca o login normalmente no Chrome que abriu. Ele fechara automaticamente apos entrar.")
+        deadline = _time.monotonic() + max(30, int(timeout_seconds))
+        logged_in_url = ""
+        while _time.monotonic() < deadline:
+            if _stop():
+                raise RuntimeError("Execucao interrompida pelo usuario.")
+            if proc.poll() is not None:
+                raise RuntimeError("Navegador fechado antes da conclusao do login no Coral.")
+            try:
+                with _urlopen(f"http://127.0.0.1:{debug_port}/json/list", timeout=1.5) as resp:
+                    pages = _json.loads(resp.read().decode("utf-8", errors="replace"))
+                for page in pages:
+                    if not isinstance(page, dict) or page.get("type") != "page":
+                        continue
+                    url = str(page.get("url") or "")
+                    if "coral.aluguefoco.com.br" in url.lower() and "/login" not in url.lower():
+                        logged_in_url = url
+                        break
+                if logged_in_url:
+                    break
+            except Exception:
+                pass
+            _time.sleep(0.5)
+
+        if not logged_in_url:
+            raise RuntimeError("Tempo esgotado aguardando o login no Coral.")
+
+        _time.sleep(1.0)
+        opts = _ChromeOptions()
+        opts.add_experimental_option("debuggerAddress", f"127.0.0.1:{debug_port}")
+        try:
+            driver = _webdriver.Chrome(options=opts)
+        except Exception:
+            from selenium.webdriver.chrome.service import Service as _ChromeService
+            from webdriver_manager.chrome import ChromeDriverManager as _CDM
+            driver = _webdriver.Chrome(service=_ChromeService(_CDM().install()), options=opts)
+
+        try:
+            for handle in driver.window_handles:
+                driver.switch_to.window(handle)
+                if "coral.aluguefoco.com.br" in str(driver.current_url or "").lower():
+                    break
+        except Exception:
+            pass
+
+        read_js = """
+        return (() => {
+          const clean = (v) => {
+            if (typeof v !== 'string') return null;
+            const t = v.trim().replace(/^Bearer\\s+/i, '').trim();
+            return t.length >= 8 ? t : null;
+          };
+          try {
+            const raw = window.localStorage && window.localStorage.getItem('user');
+            if (raw) {
+              const p = JSON.parse(raw);
+              if (p && typeof p.token === 'string') {
+                const t = clean(p.token);
+                if (t) return t;
+              }
+            }
+          } catch (e) {}
+          const jwtRe = /eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}/;
+          for (const st of [window.localStorage, window.sessionStorage]) {
+            try {
+              for (let i = 0; i < st.length; i++) {
+                const val = st.getItem(st.key(i));
+                const m = val && String(val).match(jwtRe);
+                if (m) return m[0];
+              }
+            } catch (e) {}
+          }
+          return null;
+        })();
+        """
+        prev_tok = str(previous_token or "").strip()
+        token = None
+        cleared_expired = False
+        token_deadline = _time.monotonic() + (max(30, int(timeout_seconds)) if prev_tok else 12)
+        while _time.monotonic() < token_deadline:
+            if _stop():
+                raise RuntimeError("Execucao interrompida pelo usuario.")
+            try:
+                val = driver.execute_script(read_js)
+                if isinstance(val, str) and len(val.strip()) >= 8:
+                    cand = val.strip()
+                    if prev_tok and cand == prev_tok:
+                        if not cleared_expired:
+                            cleared_expired = True
+                            _log("Sessao antiga expirada detectada no navegador. Redirecionando para novo login...")
+                            driver.execute_script("try { window.localStorage.removeItem('user'); } catch(e) {}")
+                            driver.get("https://coral.aluguefoco.com.br/login")
+                    else:
+                        token = cand
+                        break
+            except Exception:
+                pass
+            _time.sleep(0.45)
+
+        if not token:
+            raise RuntimeError("Login detectado, mas nao foi possivel ler o token do Coral.")
+
+        try:
+            user_agent = str(driver.execute_script("return navigator.userAgent;") or "").strip()
+        except Exception:
+            user_agent = ""
+
+        cookies = {}
+        try:
+            cdp = driver.execute_cdp_cmd("Network.getAllCookies", {})
+            raw_ck = cdp.get("cookies", []) if isinstance(cdp, dict) else []
+        except Exception:
+            raw_ck = driver.get_cookies() or []
+        for item in raw_ck:
+            if isinstance(item, dict) and item.get("name") and item.get("value") is not None:
+                dom = str(item.get("domain") or "").lower()
+                if not dom or "aluguefoco.com.br" in dom:
+                    cookies[str(item["name"])] = str(item["value"])
+
+        _log("Login no Coral confirmado! Fechando navegador e continuando via API...")
+        return {"token": token, "user_agent": user_agent, "cookies": cookies}
+    finally:
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=4)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+
 class CoralCashDownloader:
     def __init__(self, coral_user: str, coral_password: str, visible: bool, log) -> None:
         self.coral_user = coral_user
@@ -618,16 +820,83 @@ class CoralCashDownloader:
     def download(self, start: datetime, end: datetime) -> Path:
         self.download_dir.mkdir(parents=True, exist_ok=True)
         self._clean_downloads()
-        self.driver = self._create_driver()
-        try:
-            self._open_reports()
-            self._select_category(REPORT_CATEGORY)
-            self._select_report(REPORT_NAME)
-            self._select_period(start, end)
-            self._click_generate()
-            return self._wait_csv()
-        finally:
-            self._close()
+        return self._download_via_api(start, end)
+
+    def _download_via_api(self, start: datetime, end: datetime) -> Path:
+        from datetime import timedelta as _timedelta, timezone as _timezone
+        api_base = os.environ.get("CORAL_API_BASE_URL", "https://servicescoral.aluguefoco.com.br").rstrip("/")
+        report_key = "cash-all-stores"
+        tz_sp = _timezone(_timedelta(hours=-3))
+        start_iso = start.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=tz_sp).astimezone(_timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        end_iso = end.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=tz_sp).astimezone(_timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        params = {
+            "periodStart": start.strftime("%Y-%m-%d"),
+            "periodEnd": end.strftime("%Y-%m-%d"),
+            "start": start_iso,
+            "end": end_iso,
+        }
+
+        token = ""
+        cookies = {}
+        user_agent = "SistemaFOCO-CashCoral/1.0"
+        with requests.Session() as session:
+            if self.coral_user and self.coral_password:
+                self.log("Coral API: autenticando para baixar Cash...")
+                auth_resp = session.post(
+                    f"{api_base}/api/auth/login",
+                    json={"login": self.coral_user, "password": self.coral_password},
+                    headers={"Accept": "application/json"},
+                    timeout=(10, 30),
+                )
+                if 200 <= auth_resp.status_code < 300:
+                    payload = auth_resp.json()
+                    token = str(((payload.get("data") or {}) if isinstance(payload, dict) else {}).get("token") or "").strip()
+                elif auth_resp.status_code != 403 or "HumanCheckRequired" not in (auth_resp.text or ""):
+                    raise RuntimeError(f"Coral API HTTP {auth_resp.status_code} no login.")
+
+            if not token:
+                sess = _coral_autenticar_navegador(log=self.log)
+                token = str(sess["token"]).strip()
+                cookies = dict(sess.get("cookies") or {})
+                if sess.get("user_agent"):
+                    user_agent = str(sess["user_agent"]).strip()
+
+            headers = {
+                "Accept": "application/json",
+                "Authorization": f"Bearer {token}",
+                "Origin": "https://coral.aluguefoco.com.br",
+                "Referer": "https://coral.aluguefoco.com.br/",
+                "User-Agent": user_agent,
+            }
+            for ck_name, ck_val in cookies.items():
+                session.cookies.set(ck_name, ck_val, domain=".aluguefoco.com.br")
+
+            self.log("Coral API: gerando relatorio de Cash (cash-all-stores)...")
+            gen_resp = session.get(
+                f"{api_base}/api/analytics/report/generate/{report_key}",
+                params=params,
+                headers=headers,
+                timeout=(10, 60),
+            )
+            if not 200 <= gen_resp.status_code < 300:
+                raise RuntimeError(f"Coral API HTTP {gen_resp.status_code} ao gerar Cash.")
+            data = gen_resp.json().get("data")
+            filename = data[0] if isinstance(data, list) and data else None
+            if not isinstance(filename, str) or not filename.lower().endswith(".csv"):
+                raise RuntimeError("Coral API nao retornou nome de CSV valido para Cash.")
+
+            self.log(f"Coral API: baixando {filename}...")
+            dl_resp = session.get(
+                f"{api_base}/api/analytics/bitstream/{report_key}/{filename}",
+                headers={**headers, "Accept": "text/csv, application/octet-stream"},
+                timeout=(10, 60),
+            )
+            if not 200 <= dl_resp.status_code < 300 or not dl_resp.content:
+                raise RuntimeError(f"Coral API HTTP {dl_resp.status_code} ao baixar CSV de Cash.")
+            csv_path = self.download_dir / Path(filename).name
+            csv_path.write_bytes(dl_resp.content)
+            self.log(f"CSV de Cash baixado com sucesso: {csv_path.name}")
+            return csv_path
 
     def _create_driver(self):
         options = webdriver.ChromeOptions()

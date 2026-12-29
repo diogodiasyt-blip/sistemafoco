@@ -6,9 +6,17 @@ import getpass
 from datetime import datetime
 import pandas as pd
 import os
+import socket
+import subprocess
 import sys
+import tempfile
 import threading
 import time
+import copy
+import unicodedata
+import json
+import re
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from urllib.parse import quote
 try:
@@ -31,12 +39,213 @@ from selenium.common.exceptions import (
 URL_VALIDACAO = "https://raw.githubusercontent.com/diogodiasyt-blip/validacaofoco/refs/heads/main/chave"
 URL_CORAL_LOGIN = "https://coral.aluguefoco.com.br/login"
 URL_CORAL_CONTRATOS = "https://coral.aluguefoco.com.br/contratos"
+CORAL_API_BASE_URL = os.environ.get("CORAL_API_BASE_URL", "https://servicescoral.aluguefoco.com.br").rstrip("/")
+CORAL_API_LOGIN_URL = f"{CORAL_API_BASE_URL}/api/auth/login"
+CORAL_API_RENT_AGREEMENT_URL = f"{CORAL_API_BASE_URL}/api/rentagreement"
+CORAL_API_PAYMENT_URL = f"{CORAL_API_RENT_AGREEMENT_URL}/payment"
+CORAL_API_HTTP_TIMEOUT_SECONDS = max(10, int(os.environ.get("CORAL_API_HTTP_TIMEOUT_SECONDS", "45")))
 XPATH_ABA_CONTRATOS = "/html/body/foco-app/div[1]/foco-rent-agreement-home/div/ngb-tabset/ul/li[3]/a"
 XPATH_CAMPO_BUSCA_CONTRATOS = "/html/body/foco-app/div[1]/foco-rent-agreement-home/div/div/div[2]/input"
 XPATH_ABA_PAGAMENTOS = "/html/body/foco-app/div[1]/foco-rent-agreement-edit/div/div[1]/div/div/div[2]/div[11]/button"
 XPATH_EFETUAR_PAGAMENTO = "/html/body/foco-app/div[1]/foco-rent-agreement-edit/div/div[2]/div[6]/foco-rent-agreement-payment/div/div[2]/div/div[2]/div[16]/button"
 APP_CREDENTIAL_SERVICE = "SistemaFOCO"
 CREDENTIAL_MODULE_KEY = "repasse_coral"
+HUMAN_CHECK_AUTH_TIMEOUT_SECONDS = 300
+_JWT_PATTERN = re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
+
+_READ_CORAL_TOKEN_JS = """
+return (() => {
+  const cleanToken = (val) => {
+    if (typeof val !== 'string') return null;
+    const t = val.trim().replace(/^Bearer\\s+/i, '').trim();
+    return t.length >= 8 ? t : null;
+  };
+  try {
+    const rawUser = window.localStorage && window.localStorage.getItem('user');
+    if (rawUser) {
+      const parsedUser = JSON.parse(rawUser);
+      if (parsedUser && typeof parsedUser.token === 'string') {
+        const t = cleanToken(parsedUser.token);
+        if (t) return t;
+      }
+    }
+  } catch (e) {}
+  const jwtRe = /eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}/;
+  const stores = [window.localStorage, window.sessionStorage];
+  for (const store of stores) {
+    try {
+      for (let i = 0; i < store.length; i++) {
+        const val = store.getItem(store.key(i));
+        if (!val) continue;
+        const m = String(val).match(jwtRe);
+        if (m) return m[0];
+      }
+    } catch (e) {}
+  }
+  return null;
+})();
+"""
+
+
+def _find_local_browser_executable():
+    candidates = [
+        os.path.join(os.environ.get("PROGRAMFILES", ""), "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(os.environ.get("PROGRAMFILES(X86)", ""), "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(os.environ.get("PROGRAMFILES(X86)", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
+        os.path.join(os.environ.get("PROGRAMFILES", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
+    ]
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    raise RuntimeError("Google Chrome ou Microsoft Edge nao encontrado neste computador.")
+
+
+def _find_free_local_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _is_human_check_payload(parsed):
+    if not isinstance(parsed, dict):
+        return False
+    status = int(parsed.get("_http_status") or 0)
+    if status != 403:
+        return False
+    data = parsed.get("data")
+    if isinstance(data, dict) and str(data.get("code", "")).strip() == "HumanCheckRequired":
+        return True
+    raw_msg = str(parsed.get("message") or "") + " " + str(data or "")
+    return "HumanCheckRequired" in raw_msg or "Human verification required" in raw_msg
+
+
+def autenticar_coral_no_navegador(*, log=lambda msg: None, should_stop=lambda: False, timeout_seconds=HUMAN_CHECK_AUTH_TIMEOUT_SECONDS):
+    """Abre o Chrome real do Windows (sem chromedriver na tela /login) para o operador
+    concluir o login no Coral, captura localStorage['user'].token + cookies + User-Agent
+    e fecha o navegador automaticamente."""
+    browser_exe = _find_local_browser_executable()
+    debug_port = _find_free_local_port()
+    profile_dir = Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir())) / "SistemaFOCO" / "coral_browser_profile"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        browser_exe,
+        f"--remote-debugging-port={debug_port}",
+        f"--user-data-dir={profile_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--window-size=1100,820",
+        "--new-window",
+        URL_CORAL_LOGIN,
+    ]
+    log("API Coral solicitou verificacao humana. Abrindo Chrome local para login...")
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    driver = None
+    try:
+        log("Faca o login normalmente no navegador que abriu. Ele fechara automaticamente apos entrar.")
+        deadline = time.monotonic() + max(30, int(timeout_seconds))
+        logged_in_url = ""
+        while time.monotonic() < deadline:
+            if should_stop():
+                raise ParadaSolicitada("Execucao interrompida pelo usuario.")
+            if proc.poll() is not None:
+                raise RuntimeError("Navegador fechado antes da conclusao do login no Coral.")
+            try:
+                resp = requests.get(f"http://127.0.0.1:{debug_port}/json/list", timeout=1.5)
+                if resp.status_code == 200:
+                    for page in resp.json():
+                        if not isinstance(page, dict) or page.get("type") != "page":
+                            continue
+                        url = str(page.get("url") or "")
+                        if "coral.aluguefoco.com.br" in url.lower() and "/login" not in url.lower():
+                            logged_in_url = url
+                            break
+                    if logged_in_url:
+                        break
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+        if not logged_in_url:
+            raise RuntimeError("Tempo esgotado aguardando a conclusao do login no Coral.")
+
+        time.sleep(1.0)
+        options = Options()
+        options.add_experimental_option("debuggerAddress", f"127.0.0.1:{debug_port}")
+        try:
+            driver = webdriver.Chrome(options=options)
+        except Exception:
+            from selenium.webdriver.chrome.service import Service as ChromeService
+            from webdriver_manager.chrome import ChromeDriverManager
+
+            driver = webdriver.Chrome(
+                service=ChromeService(ChromeDriverManager().install()),
+                options=options,
+            )
+
+        try:
+            for handle in driver.window_handles:
+                driver.switch_to.window(handle)
+                if "coral.aluguefoco.com.br" in str(driver.current_url or "").lower():
+                    break
+        except Exception:
+            pass
+
+        captured_token = None
+        for _ in range(10):
+            if should_stop():
+                raise ParadaSolicitada("Execucao interrompida pelo usuario.")
+            try:
+                raw_token = driver.execute_script(_READ_CORAL_TOKEN_JS)
+                if isinstance(raw_token, str) and len(raw_token.strip()) >= 8:
+                    captured_token = raw_token.strip()
+                    break
+            except Exception:
+                pass
+            time.sleep(0.4)
+
+        if not captured_token:
+            raise RuntimeError("Login detectado no navegador, mas nao foi possivel ler o token da sessao do Coral.")
+
+        try:
+            user_agent = str(driver.execute_script("return navigator.userAgent;") or "").strip()
+        except Exception:
+            user_agent = ""
+
+        cookies_dict = {}
+        try:
+            cdp_res = driver.execute_cdp_cmd("Network.getAllCookies", {})
+            raw_cookies = cdp_res.get("cookies", []) if isinstance(cdp_res, dict) else []
+        except Exception:
+            raw_cookies = driver.get_cookies() or []
+        for item in raw_cookies:
+            if isinstance(item, dict) and item.get("name") and item.get("value") is not None:
+                domain = str(item.get("domain") or "").lower()
+                if not domain or "aluguefoco.com.br" in domain:
+                    cookies_dict[str(item["name"])] = str(item["value"])
+
+        log("Login no Coral confirmado! Fechando navegador e continuando via API...")
+        return {
+            "token": captured_token,
+            "user_agent": user_agent,
+            "cookies": cookies_dict,
+        }
+    finally:
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=4)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
 COLUNAS = {
     "status": 3,
@@ -64,6 +273,307 @@ SOFT_RED = "#fff1ef"
 
 class ParadaSolicitada(Exception):
     """Interrompe a fila apenas nos pontos seguros do processamento."""
+
+
+class FalhaTransporteCoralApi(RuntimeError):
+    """Falha de rede sem garantia de que o servidor recebeu a requisicao."""
+
+
+class FalhaFinanceiraNaoRepetivel(RuntimeError):
+    """Impede nova tentativa automatica depois do envio do PUT financeiro."""
+
+
+class ResultadoIndeterminadoRepasseApi(FalhaFinanceiraNaoRepetivel):
+    """O resultado do PUT nao pode ser confirmado com seguranca."""
+
+
+RENT_AGREEMENT_PUT_FIELDS = (
+    "addressStreet", "alias", "birthDate", "cep", "city", "comment", "complement",
+    "country", "coupons", "customerCountryIso", "customerExperience", "digitalFineValue",
+    "discountPricePrepayment", "disregardDma", "documentNumber", "driverLicense",
+    "driverLicenseIssueDate", "driverLicenseNotRequired", "driverLicenseValidateDate", "email",
+    "extraDays", "id", "isOldPrice", "lastScore", "lastScoreDate", "name", "nationality",
+    "neighborhood", "nonRevPermissionFinished", "nonRevPermissionPosted", "number", "optionals",
+    "packageNumber", "paidPrice", "passport", "payments", "phone1", "phone2",
+    "phoneAcceptWhatsapp", "regardDma", "rescue", "return", "searchId", "state", "status",
+    "tagPrice", "type", "upgradeReason", "upgradeType", "upgradeUpsellComment",
+    "upgradeVehicleClass", "useInternationalDocument",
+)
+
+
+def normalizar_texto_api(valor):
+    texto = unicodedata.normalize("NFKD", str(valor or ""))
+    texto = "".join(ch for ch in texto if not unicodedata.combining(ch))
+    return " ".join(texto.replace("_", " ").replace("-", " ").upper().split())
+
+
+def status_apto_para_repasse_api(status):
+    normalizado = normalizar_texto_api(status)
+    return normalizado in {
+        "AGUARDANDO DEVOLUCAO",
+        "WAITING RETURN",
+        "AWAITING RETURN",
+        "WAITING FOR RETURN",
+        "STARTED",
+        "OPEN",
+    }
+
+
+def data_repasse_para_iso(data_br):
+    data = datetime.strptime(str(data_br).strip(), "%d/%m/%Y")
+    return data.strftime("%Y-%m-%dT03:00:00.000Z")
+
+
+def decimal_monetario(valor):
+    try:
+        return Decimal(str(valor).strip().replace("R$", "").replace(" ", "").replace(",", ".")).quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"Valor monetario invalido: {valor}") from exc
+
+
+def pagamento_invoice_corresponde(pagamento, valor, data_iso):
+    if not isinstance(pagamento, dict) or str(pagamento.get("type") or "").lower() != "invoice":
+        return False
+    try:
+        mesmo_valor = decimal_monetario(pagamento.get("value")) == decimal_monetario(valor)
+    except ValueError:
+        return False
+    data_existente = str(pagamento.get("date") or "")[:10]
+    return mesmo_valor and data_existente == str(data_iso)[:10]
+
+
+def contrato_possui_invoice(contrato_api, valor, data_iso):
+    pagamentos = contrato_api.get("payments") if isinstance(contrato_api, dict) else []
+    return any(pagamento_invoice_corresponde(item, valor, data_iso) for item in (pagamentos or []))
+
+
+def _id_api(valor):
+    return valor.get("id") if isinstance(valor, dict) else valor
+
+
+def montar_cupons_formulario(contrato_api, search_id):
+    detalhes = (contrato_api.get("couponsDetailed") or {}).get("details") or {}
+
+    def codigos(tipo):
+        encontrados = []
+        for item in detalhes.get(tipo) or []:
+            cupom = item.get("coupon") if isinstance(item, dict) else item
+            codigo = cupom.get("code") if isinstance(cupom, dict) else cupom
+            if codigo:
+                encontrados.append(codigo)
+        return encontrados or None
+
+    drv_total = 0
+    for grupo in detalhes.values():
+        if isinstance(grupo, list):
+            drv_total += sum(float(item.get("drvTotal") or 0) for item in grupo if isinstance(item, dict))
+    return {
+        "searchId": f"CORAL-COUPONS-{int(time.time() * 1000)}",
+        "included": codigos("included") or [],
+        "conquered": codigos("conquered"),
+        "added": codigos("added"),
+        "drvTotal": drv_total,
+    }
+
+
+def montar_opcionais_formulario(contrato_api):
+    if normalizar_texto_api(contrato_api.get("status")) == "OPEN":
+        resultado = copy.deepcopy(contrato_api.get("optionals") or [])
+        for item in resultado:
+            if isinstance(item, dict):
+                item["optionalHistory"] = ""
+        return resultado
+
+    resultado = []
+    for item in contrato_api.get("optionals") or []:
+        if not isinstance(item, dict):
+            continue
+        historico = item.get("optionalHistory") if isinstance(item.get("optionalHistory"), dict) else {}
+        opcional = copy.deepcopy(historico.get("data") or item.get("optional") or {})
+        resultado.append({
+            "code": item.get("optionalCode") or opcional.get("code"),
+            "quantity": 1,
+            "fees": item.get("fees"),
+            "type": item.get("type"),
+            "discount": item.get("discount"),
+            "optional": opcional,
+            "version": opcional.get("version"),
+            "price": item.get("price"),
+            "dailyPrice": item.get("dailyPrice"),
+            "hourPrice": item.get("hourPrice"),
+            "extraInfo": [item.get("rentAgreementOptionalExtraInfo")],
+            "id": item.get("id"),
+            "optionalHistory": "",
+        })
+    return resultado
+
+
+def calcular_desconto_exato_formulario(contrato_api):
+    detalhes = (contrato_api.get("couponsDetailed") or {}).get("details") or {}
+    desconto_cupons = sum(
+        Decimal(str(item.get("total") or 0))
+        for grupo in detalhes.values() if isinstance(grupo, list)
+        for item in grupo if isinstance(item, dict)
+    )
+    if desconto_cupons:
+        return desconto_cupons
+
+    if normalizar_texto_api(contrato_api.get("status")) == "OPEN":
+        taxas = contrato_api.get("subtotalDailyFee") or []
+        if isinstance(taxas, str):
+            try:
+                taxas = json.loads(taxas)
+            except (TypeError, ValueError):
+                taxas = []
+        total_diario = Decimal(str(contrato_api.get("dailyPrice") or 0)) * Decimal(
+            str(contrato_api.get("days") or 0)
+        )
+        percentual = sum(
+            Decimal(str(item.get("percentage") or 0))
+            for item in taxas if isinstance(item, dict)
+        )
+        if total_diario and percentual:
+            calculo_js = float(contrato_api.get("totalDaily") or 0) * (float(percentual) / 100)
+            return Decimal(str(calculo_js))
+    return Decimal(str(contrato_api.get("discountPrice") or 0))
+
+
+def obter_numero_pacote(contrato_api):
+    customer = contrato_api.get("customer") if isinstance(contrato_api.get("customer"), dict) else {}
+    classe = _id_api(contrato_api.get("rentedVehicleClass")) or _id_api(contrato_api.get("vehicleClass"))
+    for pacote in customer.get("packagesTravelMore") or []:
+        if isinstance(pacote, dict) and str(pacote.get("vehicleClassId") or "") == str(classe or ""):
+            return pacote.get("packageNumber")
+    return 0
+
+
+def arredondar_desconto_open_para_centavos(contrato_api, desconto_exato):
+    taxas = contrato_api.get("subtotalDailyFee") or []
+    if isinstance(taxas, str):
+        try:
+            taxas = json.loads(taxas)
+        except (TypeError, ValueError):
+            taxas = []
+    percentual = sum(
+        Decimal(str(item.get("percentage") or 0))
+        for item in taxas if isinstance(item, dict)
+    )
+    if percentual:
+        desconto_matematico = (
+            Decimal(str(contrato_api.get("dailyPrice") or 0))
+            * Decimal(str(contrato_api.get("days") or 0))
+            * percentual
+            / Decimal("100")
+        )
+        return desconto_matematico.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return desconto_exato.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def resumir_erro_api(resposta):
+    if not isinstance(resposta, dict):
+        return "Resposta de erro sem JSON estruturado"
+    partes = []
+    for chave in ("message", "error", "code", "details", "errors"):
+        valor = resposta.get(chave)
+        if valor not in (None, "", [], {}):
+            partes.append(f"{chave}={json.dumps(valor, ensure_ascii=False, default=str)}")
+    texto = "; ".join(partes) or f"HTTP {resposta.get('_http_status', 'desconhecido')}"
+    texto = re.sub(r"(?i)bearer\s+[A-Za-z0-9._-]+", "Bearer [OCULTO]", texto)
+    texto = re.sub(r"\b\d{11,14}\b", "[DOCUMENTO OCULTO]", texto)
+    return texto[:800]
+
+
+def montar_payload_atualizacao_contrato(
+    contrato_api, valor, data_iso, *, search_id=None, optionals=None, coupons=None
+):
+    if not isinstance(contrato_api, dict) or not contrato_api.get("id"):
+        raise RuntimeError("Contrato consultado sem data.id para atualizacao.")
+    customer = contrato_api.get("customer") if isinstance(contrato_api.get("customer"), dict) else {}
+    origem = {}
+    origem.update(customer)
+    origem.update(contrato_api)
+    reservation = contrato_api.get("reservation") if isinstance(contrato_api.get("reservation"), dict) else {}
+    status_normalizado = normalizar_texto_api(contrato_api.get("status"))
+    desconto_exato = calcular_desconto_exato_formulario(contrato_api)
+    search_id = search_id or f"CORAL-{int(time.time() * 1000)}"
+    origem.update({
+        "country": _id_api(customer.get("country")),
+        "nationality": _id_api(customer.get("nationality")),
+        "state": _id_api(customer.get("state")),
+        "customerCountryIso": (customer.get("country") or {}).get("iso3") if isinstance(customer.get("country"), dict) else None,
+        "driverLicenseNotRequired": bool(customer.get("driverLicenseNotRequired", False)),
+        "disregardDma": False,
+        "return": {"accessories": {}, "accessoriesForm": {}, "returnWithoutLeave": False},
+        "searchId": search_id,
+        "isOldPrice": False,
+        "optionals": copy.deepcopy(optionals if optionals is not None else montar_opcionais_formulario(contrato_api)),
+        "coupons": copy.deepcopy(coupons if coupons is not None else montar_cupons_formulario(contrato_api, search_id)),
+        "packageNumber": obter_numero_pacote(contrato_api),
+        "discountPricePrepayment": float(desconto_exato)
+        if status_normalizado == "OPEN" else reservation.get("discountPricePrepayment"),
+        "tagPrice": 0,
+        "nonRevPermissionFinished": True,
+        "nonRevPermissionPosted": True,
+        "upgradeVehicleClass": _id_api(contrato_api.get("rentedVehicleClass")),
+        "upgradeReason": _id_api(contrato_api.get("upgradeReason")),
+        "rescue": None,
+    })
+    payload = {campo: copy.deepcopy(origem.get(campo)) for campo in RENT_AGREEMENT_PUT_FIELDS}
+    if not any(
+        contrato_api.get(campo)
+        for campo in ("upgradeReason", "upgradeType", "upgradeUpsellComment", "rentedVehicleClass")
+    ):
+        for campo in ("upgradeReason", "upgradeType", "upgradeUpsellComment", "upgradeVehicleClass"):
+            payload.pop(campo, None)
+    pagamentos_atuais = copy.deepcopy(contrato_api.get("payments") or [])
+    if not isinstance(pagamentos_atuais, list):
+        raise RuntimeError("Contrato retornou payments em formato invalido.")
+    pagamentos_normais = [
+        item for item in pagamentos_atuais
+        if not isinstance(item, dict) or not bool(item.get("bail"))
+    ]
+    pagamentos_caucao = [
+        item for item in pagamentos_atuais
+        if isinstance(item, dict) and bool(item.get("bail"))
+    ]
+    novo_boleto = {"type": "invoice", "value": float(decimal_monetario(valor)), "date": data_iso}
+    payload["payments"] = pagamentos_normais + [novo_boleto] + pagamentos_caucao
+    return payload
+
+
+def montar_payload_calculo_pagamento(
+    contrato_api, *, search_id=None, optionals=None, coupons=None
+):
+    search_id = search_id or f"CORAL-{int(time.time() * 1000)}"
+    desconto_exato = calcular_desconto_exato_formulario(contrato_api)
+    total_diario = Decimal(str(contrato_api.get("totalDaily") or 0)).quantize(Decimal("0.01"))
+    if normalizar_texto_api(contrato_api.get("status")) == "OPEN":
+        desconto_arredondado = arredondar_desconto_open_para_centavos(contrato_api, desconto_exato)
+        total_price = float(contrato_api.get("totalDaily") or 0) - float(desconto_arredondado)
+    else:
+        total_price = float(total_diario - desconto_exato) if desconto_exato else contrato_api.get("totalPrice")
+    reservation = contrato_api.get("reservation") if isinstance(contrato_api.get("reservation"), dict) else {}
+    return {
+        "action": "edit",
+        "coupons": copy.deepcopy(coupons if coupons is not None else montar_cupons_formulario(contrato_api, search_id)),
+        "days": contrato_api.get("days"),
+        "discountPrice": float(desconto_exato) if desconto_exato else contrato_api.get("discountPrice"),
+        "discountPricePrepayment": float(desconto_exato)
+        if normalizar_texto_api(contrato_api.get("status")) == "OPEN"
+        else reservation.get("discountPricePrepayment"),
+        "extraHours": contrato_api.get("extraHours"),
+        "isOldPrice": bool(contrato_api.get("isOldPrice", False)),
+        "optionals": copy.deepcopy(optionals if optionals is not None else montar_opcionais_formulario(contrato_api)),
+        "paidPrice": contrato_api.get("paidPrice"),
+        "rentAgreement": {"id": contrato_api.get("id")},
+        "searchId": search_id,
+        "tagPrice": contrato_api.get("tagPrice") or 0,
+        "totalPrice": total_price,
+        "upgradeReason": copy.deepcopy(contrato_api.get("upgradeReason")),
+        "upgradeType": contrato_api.get("upgradeType"),
+        "upgradeUpsellComment": contrato_api.get("upgradeUpsellComment"),
+        "upgradeVehicleClass": _id_api(contrato_api.get("rentedVehicleClass")),
+    }
 
 
 def obter_current_url_segura(driver):
@@ -114,6 +624,10 @@ class AppRepasse:
         self.driver = None
         self.wait = None
         self.campo_busca = None
+        self.coral_api_token = ""
+        self.coral_api_token_obtained_at = None
+        self.coral_api_cookies = {}
+        self.coral_api_user_agent = "SistemaFOCO-RepasseAPI/1.0"
         self.processando = False
         self.pausa_ativa = False
         self.evento_pausa = threading.Event()
@@ -124,7 +638,7 @@ class AppRepasse:
         self.senha = tk.StringVar()
         self.aba_selecionada = tk.StringVar()
         self.data_repasse_var = tk.StringVar()
-        self.modo_invisivel = tk.BooleanVar(value=False)
+        self.modo_invisivel = tk.BooleanVar(value=True)
 
         self.progresso = tk.DoubleVar(value=0)
         self.df = None
@@ -361,8 +875,9 @@ class AppRepasse:
         ).grid(row=1, column=1, sticky="w")
         self.check_modo = ctk.CTkCheckBox(
             config_grid,
-            text="Executar em modo invisivel",
+            text="Integracao direta pela API (sem navegador)",
             variable=self.modo_invisivel,
+            state="disabled",
             font=("Segoe UI", 13),
             text_color="#303030",
             checkbox_width=22,
@@ -585,19 +1100,12 @@ class AppRepasse:
                         self.escrever_log(f"🔍 Processando: {contrato_atual} | R$ {valor_str}" + (f" (Tentativa {self.tentativas_do_contrato_atual + 1})" if self.tentativas_do_contrato_atual > 0 else ""))
 
                         if self.tentativas_do_contrato_atual > 0:
-                            self.escrever_log("🔄 Erro anterior. Retornando para a URL base de contratos...")
-                        url_atual = obter_current_url_segura(self.driver)
-                        if not self.driver:
-                            if not self.abrir_coral():
-                                raise Exception("Falha ao abrir o Coral.")
-                        elif not url_atual:
-                            raise Exception("Sessao do Chrome foi encerrada. Reinicie o robo para abrir um novo navegador.")
+                            self.escrever_log("🔄 Erro anterior. Renovando a consulta segura pela API...")
 
-                        self.preparar_tela_contratos_para_proximo_loop()
-
-                        self.buscar_contrato_seguro(contrato_atual)
-                        status_real = self.obter_status_real()
-                        if "AGUARDANDO DEVOLUÇÃO" not in status_real:
+                        self.escrever_log(f"API Coral: consultando o contrato {contrato_atual}.")
+                        contrato_api = self.consultar_contrato_api(contrato_atual)
+                        status_real = self.extrair_status_contrato_api(contrato_api)
+                        if not status_apto_para_repasse_api(status_real):
                             self.ignorados += 1
                             self.contratos_ignorados.append(f"{contrato_atual} | Status: {status_real}")
                             self.atualizar_labels_resultados()
@@ -606,7 +1114,7 @@ class AppRepasse:
                             break
 
                         self.verificar_controle_execucao()
-                        sucesso = self.lancar_repasse(contrato_atual, valor_str)
+                        sucesso = self.lancar_repasse(contrato_atual, valor_str, contrato_api=contrato_api)
                         if sucesso:
                             self.lancados += 1
                             self.contratos_lancados.append(contrato_atual)
@@ -619,6 +1127,15 @@ class AppRepasse:
 
                     except ParadaSolicitada:
                         raise
+                    except FalhaFinanceiraNaoRepetivel as e:
+                        self.erros += 1
+                        self.contratos_com_erro.append(f"{contrato_atual} | {e}")
+                        self.atualizar_labels_resultados()
+                        self.escrever_log(
+                            f"🛑 Contrato {contrato_atual} marcado como ERRO sem nova tentativa automatica: {e}"
+                        )
+                        self.salvar_relatorio_parcial()
+                        break
                     except Exception as e:
                         self.tentativas_do_contrato_atual += 1
                         self.escrever_log(f"❌ Erro na tentativa {self.tentativas_do_contrato_atual} para o contrato {contrato_atual}: {e}")
@@ -672,111 +1189,210 @@ class AppRepasse:
         self.btn_pausar.configure(state="disabled", text="Pausar")
         self.btn_parar.configure(state="disabled")
 
-    # ====================== LANÇAMENTO CORRIGIDO ======================
-    def lancar_repasse(self, contrato, valor_str):
+    # ====================== API DO CORAL ======================
+    def _login_coral_api(self, force=False):
+        if self.coral_api_token and not force:
+            return self.coral_api_token
+        usuario = self.usuario.get().strip()
+        senha = self.senha.get().strip()
+        if usuario and senha:
+            self.escrever_log(f"API Coral: autenticando usuario {usuario}.")
+            resposta = self._coral_api_json_request(
+                "POST",
+                CORAL_API_LOGIN_URL,
+                payload={"login": usuario, "password": senha},
+                auth=False,
+                retry_auth=False,
+                allow_http_error_json=True,
+            )
+            http_status = int(resposta.get("_http_status") or 0) if isinstance(resposta, dict) else 0
+            if 200 <= http_status < 300:
+                data = resposta.get("data") if isinstance(resposta, dict) else None
+                token = str(data.get("token") or "").strip() if isinstance(data, dict) else ""
+                if not token:
+                    raise RuntimeError("Login da API do Coral nao retornou data.token.")
+                self.coral_api_token = token
+                self.coral_api_token_obtained_at = datetime.now()
+                self.escrever_log("API Coral: autenticacao confirmada.")
+                return token
+            if not _is_human_check_payload(resposta):
+                detalhe = resposta.get("message") or resposta.get("error") or f"HTTP {http_status}"
+                raise RuntimeError(f"Coral API HTTP {http_status}: {detalhe}")
+        else:
+            self.escrever_log("Usuario/senha nao preenchidos; iniciando login assistido no navegador.")
+
+        browser_session = autenticar_coral_no_navegador(
+            log=self.escrever_log,
+            should_stop=lambda: self.evento_parada.is_set(),
+        )
+        self.coral_api_token = str(browser_session["token"]).strip()
+        self.coral_api_cookies = dict(browser_session.get("cookies") or {})
+        if browser_session.get("user_agent"):
+            self.coral_api_user_agent = str(browser_session["user_agent"]).strip()
+        self.coral_api_token_obtained_at = datetime.now()
+        self.escrever_log("API Coral: autenticacao assistida confirmada.")
+        return self.coral_api_token
+
+    def _coral_api_json_request(
+        self,
+        method,
+        url,
+        *,
+        payload=None,
+        auth=True,
+        retry_auth=True,
+        allow_http_error_json=False,
+    ):
+        if auth and not self.coral_api_token:
+            self._login_coral_api()
+        headers = {
+            "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/json",
+            "User-Agent": getattr(self, "coral_api_user_agent", "SistemaFOCO-RepasseAPI/1.0"),
+        }
+        cookies = getattr(self, "coral_api_cookies", None) or None
+        if cookies:
+            headers["Origin"] = "https://coral.aluguefoco.com.br"
+            headers["Referer"] = "https://coral.aluguefoco.com.br/"
+        if auth:
+            headers["Authorization"] = f"Bearer {self.coral_api_token}"
         try:
-            self.abrir_edicao_contrato_direta(contrato)
-
-            # Verificação de pop-up de CPF
-            xpath_popup_cadastro = '/html/body/ngb-modal-window/div/div/foco-confirm-modal'
-            ja_esta_em_pagamentos = False
-
-            if self.elemento_existe(By.XPATH, xpath_popup_cadastro, timeout=8):
-                self.escrever_log("⚠️ Pop-up de cadastro pendente detectado → Caminho secundário")
-                self.clicar_seguro(By.XPATH, f'{xpath_popup_cadastro}/div[3]/button[2]', "Botão 'Sim'")
-                time.sleep(PAUSA_MEDIA)
-
-                for i in range(1, 5):
-                    btn_xpath = '/html/body/foco-app/div[1]/foco-rent-agreement-edit/div/div[3]/div/div/div[2]/button'
-                    if i == 2:
-                        btn_xpath += '[3]'
-                    elif i >= 3:
-                        btn_xpath += '[2]'
-                    self.clicar_seguro(By.XPATH, btn_xpath, f"Avançar {i}/4")
-                    time.sleep(PAUSA_MEDIA)
-
-                ja_esta_em_pagamentos = True
-                self.escrever_log("✅ Caminho secundário concluído (já na aba Pagamentos)")
-
-            else:
-                self.escrever_log("✅ Sem pop-up. Caminho normal.")
-
-            # Aba Pagamentos (só se necessário)
-            if not ja_esta_em_pagamentos:
-                self.escrever_log(f"⏳ Aguardando a aba Pagamentos ficar realmente clicável (até {TIMEOUT_PAGAMENTOS}s)...")
-                self.clicar_seguro(
-                    By.XPATH,
-                    XPATH_ABA_PAGAMENTOS,
-                    "Aba Pagamentos",
-                    timeout=TIMEOUT_PAGAMENTOS
-                )
-                time.sleep(PAUSA_MEDIA)
-
-            # Preenchimento
-            self.clicar_seguro(
-                By.XPATH,
-                '/html/body/foco-app/div[1]/foco-rent-agreement-edit/div/div[2]/div[6]/foco-rent-agreement-payment/div/div[2]/div/div[2]/div[1]/div[1]/button[4]',
-                "Boleto"
+            response = requests.request(
+                method.upper(),
+                url,
+                json=payload,
+                headers=headers,
+                cookies=cookies,
+                timeout=CORAL_API_HTTP_TIMEOUT_SECONDS,
             )
-            time.sleep(PAUSA_CURTA)
+        except requests.Timeout as exc:
+            raise FalhaTransporteCoralApi("Timeout ao comunicar com a API do Coral.") from exc
+        except requests.RequestException as exc:
+            raise FalhaTransporteCoralApi(f"Falha de comunicacao com a API do Coral: {exc}") from exc
 
-            self.digitar_seguro(
-                By.XPATH,
-                '/html/body/foco-app/div[1]/foco-rent-agreement-edit/div/div[2]/div[6]/foco-rent-agreement-payment/div/div[2]/div/div[2]/div[6]/div/div[1]/foco-form-date/div/foco-date/div/input[1]',
-                self.data_repasse_var.get(),
-                "Data"
+        try:
+            parsed = response.json() if response.content else {}
+        except ValueError:
+            parsed = {"message": (response.text or "")[:500]}
+        if not isinstance(parsed, dict):
+            parsed = {"data": parsed}
+        parsed.setdefault("_http_status", int(response.status_code))
+
+        if response.status_code == 401 and auth and retry_auth:
+            self.escrever_log("API Coral: sessao expirada; renovando o token uma unica vez.")
+            self.coral_api_token = ""
+            self._login_coral_api(force=True)
+            return self._coral_api_json_request(
+                method,
+                url,
+                payload=payload,
+                auth=auth,
+                retry_auth=False,
+                allow_http_error_json=allow_http_error_json,
             )
-            time.sleep(PAUSA_CURTA)
+        if response.status_code >= 400 and not allow_http_error_json:
+            detalhe = parsed.get("message") or parsed.get("error") or f"HTTP {response.status_code}"
+            raise RuntimeError(f"Coral API HTTP {response.status_code}: {detalhe}")
+        return parsed
 
-            self.digitar_seguro(
-                By.XPATH,
-                '/html/body/foco-app/div[1]/foco-rent-agreement-edit/div/div[2]/div[6]/foco-rent-agreement-payment/div/div[2]/div/div[2]/div[6]/div/div[2]/foco-form-input/div/div[1]/input',
-                valor_str,
-                "Valor"
+    @staticmethod
+    def extrair_status_contrato_api(contrato_api):
+        reservation = contrato_api.get("reservation") if isinstance(contrato_api.get("reservation"), dict) else {}
+        for origem in (contrato_api, reservation):
+            for campo in ("statusDescription", "rentAgreementStatus", "statusRentAgreement", "status"):
+                valor = origem.get(campo)
+                if isinstance(valor, dict):
+                    valor = next(
+                        (valor.get(chave) for chave in ("description", "name", "label", "value", "status") if valor.get(chave)),
+                        "",
+                    )
+                if str(valor or "").strip():
+                    return str(valor).strip()
+        return ""
+
+    def consultar_contrato_api(self, contrato, *, retry_auth=True):
+        resposta = self._coral_api_json_request(
+            "GET",
+            f"{CORAL_API_RENT_AGREEMENT_URL}/{quote(str(contrato).strip(), safe='')}",
+            retry_auth=retry_auth,
+        )
+        data = resposta.get("data") if isinstance(resposta, dict) else None
+        if not isinstance(data, dict) or not data.get("id"):
+            raise RuntimeError(f"Consulta do contrato {contrato} nao retornou data valida.")
+        return data
+
+    def _confirmar_invoice_apos_put(self, contrato, valor_str, data_iso):
+        try:
+            atualizado = self.consultar_contrato_api(contrato)
+        except Exception as exc:
+            raise ResultadoIndeterminadoRepasseApi(
+                "PUT enviado, mas a consulta de confirmacao falhou. Conferir manualmente antes de tentar novamente."
+            ) from exc
+        return contrato_possui_invoice(atualizado, valor_str, data_iso)
+
+    def lancar_repasse(self, contrato, valor_str, contrato_api=None):
+        contrato_api = contrato_api or self.consultar_contrato_api(contrato)
+        data_iso = data_repasse_para_iso(self.data_repasse_var.get())
+
+        if contrato_possui_invoice(contrato_api, valor_str, data_iso):
+            self.escrever_log(
+                f"API Coral: boleto de R$ {valor_str} na data informada ja existe em {contrato}; nenhuma duplicacao foi feita."
             )
-            time.sleep(PAUSA_MEDIA)
+            return True
 
-            # CONCLUSÃO
-            self.clicar_seguro(
-                By.XPATH,
-                XPATH_EFETUAR_PAGAMENTO,
-                "Efetuar pagamento"
+        search_id = f"CORAL-{int(time.time() * 1000)}"
+        optionals = montar_opcionais_formulario(contrato_api)
+        coupons = montar_cupons_formulario(contrato_api, search_id)
+        self.escrever_log(f"API Coral: validando calculo do contrato {contrato}.")
+        self._coral_api_json_request(
+            "POST",
+            CORAL_API_PAYMENT_URL,
+            payload=montar_payload_calculo_pagamento(
+                contrato_api, search_id=search_id, optionals=optionals, coupons=coupons
+            ),
+        )
+
+        payload_put = montar_payload_atualizacao_contrato(
+            contrato_api,
+            valor_str,
+            data_iso,
+            search_id=search_id,
+            optionals=optionals,
+            coupons=coupons,
+        )
+        self.escrever_log(
+            f"API Coral: incluindo boleto de R$ {valor_str} em {contrato}. O PUT financeiro sera enviado uma unica vez."
+        )
+        try:
+            resposta = self._coral_api_json_request(
+                "PUT",
+                CORAL_API_RENT_AGREEMENT_URL,
+                payload=payload_put,
+                retry_auth=False,
+                allow_http_error_json=True,
             )
-            time.sleep(PAUSA_MEDIA)
-
-            self.clicar_seguro(
-                By.XPATH,
-                '/html/body/foco-app/div[1]/foco-rent-agreement-edit/div/div[3]/div/div/div[2]/button[2]',
-                "Concluir"
-            )
-            time.sleep(PAUSA_MEDIA)
-
-            self.clicar_seguro(
-                By.XPATH,
-                '/html/body/ngb-modal-window/div/div/foco-confirm-modal/div[3]/button[2]',
-                "Atualizar contrato"
-            )
-            time.sleep(PAUSA_MEDIA)
-
-            # FECHAR MODAL FINAL (ÚNICO MOMENTO QUE CONTA COMO LANÇADO)
-            fechar_xpath = '/html/body/ngb-modal-window/div/div/foco-reservation-created/div[3]/button'
-            if self.elemento_existe(By.XPATH, fechar_xpath, timeout=10):
-                self.clicar_seguro(By.XPATH, fechar_xpath, "Fechar")
-                time.sleep(PAUSA_MEDIA)
-                self.escrever_log(f"✅ Repasse concluído e modal fechado com sucesso → {contrato}")
-                try:
-                    self.preparar_tela_contratos_para_proximo_loop()
-                except Exception as e:
-                    self.escrever_log(f"âš ï¸ Repasse jÃ¡ confirmado, mas o retorno para contratos falhou: {e}")
+        except FalhaTransporteCoralApi:
+            self.escrever_log("API Coral: resposta do PUT nao chegou; consultando o contrato antes de decidir.")
+            if self._confirmar_invoice_apos_put(contrato, valor_str, data_iso):
+                self.escrever_log("API Coral: boleto confirmado pela consulta posterior.")
                 return True
-            else:
-                self.escrever_log("⚠️ Modal de sucesso não apareceu. Tentando fluxo de descarte...")
-                self.descartar_evento_e_ir_para_contratos()
-                return False
+            raise ResultadoIndeterminadoRepasseApi(
+                "Resposta do PUT foi perdida e o boleto nao apareceu na verificacao. Nao repetir automaticamente; conferir manualmente."
+            )
 
-        except Exception as e:
-            self.escrever_log(f"❌ Falha crítica no lançamento de {contrato}: {e}")
-            return False
+        http_status = int(resposta.get("_http_status", 0) or 0)
+        if http_status >= 400:
+            detalhe = resumir_erro_api(resposta)
+            raise FalhaFinanceiraNaoRepetivel(
+                f"PUT financeiro recusado pelo Coral ({http_status}: {detalhe}). Nao houve nova tentativa automatica."
+            )
+
+        if self._confirmar_invoice_apos_put(contrato, valor_str, data_iso):
+            self.escrever_log(f"API Coral: boleto confirmado com sucesso no contrato {contrato}.")
+            return True
+        raise ResultadoIndeterminadoRepasseApi(
+            "PUT retornou sucesso, mas o boleto nao foi localizado na confirmacao. Conferir manualmente antes de repetir."
+        )
 
     def abrir_edicao_contrato_direta(self, contrato):
         url_edicao = montar_url_edicao_contrato(contrato)
