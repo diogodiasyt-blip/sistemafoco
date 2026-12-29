@@ -622,6 +622,7 @@ class AppRepasse:
         self.root.configure(bg=MAIN_BG)
 
         self.driver = None
+        self.chrome_proc = None
         self.wait = None
         self.campo_busca = None
         self.coral_api_token = ""
@@ -1064,6 +1065,10 @@ class AppRepasse:
                     return
                 self.caminho_relatorio_parcial = self.criar_arquivo_relatorio_parcial()
 
+            if self.driver is None or not sessao_driver_ativa(self.driver):
+                if not self.abrir_coral():
+                    raise RuntimeError("Nao foi possivel abrir e autenticar o Coral no navegador.")
+
             while self.indice_inicio < len(self.df):
                 self.verificar_controle_execucao()
                 self.tentativas_do_contrato_atual = 0
@@ -1100,12 +1105,16 @@ class AppRepasse:
                         self.escrever_log(f"🔍 Processando: {contrato_atual} | R$ {valor_str}" + (f" (Tentativa {self.tentativas_do_contrato_atual + 1})" if self.tentativas_do_contrato_atual > 0 else ""))
 
                         if self.tentativas_do_contrato_atual > 0:
-                            self.escrever_log("🔄 Erro anterior. Renovando a consulta segura pela API...")
+                            self.escrever_log("🔄 Erro anterior. Recuperando tela de contratos...")
+                            if not sessao_driver_ativa(self.driver):
+                                if not self.abrir_coral(relogin=True):
+                                    raise RuntimeError("Falha ao reabrir sessao do Coral.")
+                            else:
+                                self.preparar_tela_contratos_para_proximo_loop()
 
-                        self.escrever_log(f"API Coral: consultando o contrato {contrato_atual}.")
-                        contrato_api = self.consultar_contrato_api(contrato_atual)
-                        status_real = self.extrair_status_contrato_api(contrato_api)
-                        if not status_apto_para_repasse_api(status_real):
+                        self.buscar_contrato_seguro(contrato_atual)
+                        status_real = self.obter_status_real()
+                        if "AGUARDANDO DEVOLU" not in status_real:
                             self.ignorados += 1
                             self.contratos_ignorados.append(f"{contrato_atual} | Status: {status_real}")
                             self.atualizar_labels_resultados()
@@ -1114,7 +1123,7 @@ class AppRepasse:
                             break
 
                         self.verificar_controle_execucao()
-                        sucesso = self.lancar_repasse(contrato_atual, valor_str, contrato_api=contrato_api)
+                        sucesso = self.lancar_repasse_tela(contrato_atual, valor_str)
                         if sucesso:
                             self.lancados += 1
                             self.contratos_lancados.append(contrato_atual)
@@ -1173,6 +1182,12 @@ class AppRepasse:
                 if self.driver:
                     self.driver.quit()
                     self.driver = None
+            except:
+                pass
+            try:
+                if self.chrome_proc and self.chrome_proc.poll() is None:
+                    self.chrome_proc.terminate()
+                self.chrome_proc = None
             except:
                 pass
 
@@ -1394,6 +1409,125 @@ class AppRepasse:
             "PUT retornou sucesso, mas o boleto nao foi localizado na confirmacao. Conferir manualmente antes de repetir."
         )
 
+    def lancar_repasse_tela(self, contrato, valor_str):
+        try:
+            # Menu Acoes
+            self.clicar_seguro(
+                By.XPATH,
+                '/html/body/foco-app/div[1]/foco-rent-agreement-home/div/ngb-tabset/div/div/div/div/foco-rent-agreement-list/div/div/div[3]/table/tbody/tr/td[8]/div/div/button',
+                "Menu Acoes"
+            )
+            time.sleep(PAUSA_CURTA)
+
+            # Editar
+            self.clicar_seguro(
+                By.XPATH,
+                '/html/body/foco-app/div[1]/foco-rent-agreement-home/div/ngb-tabset/div/div/div/div/foco-rent-agreement-list/div/div/div[3]/table/tbody/tr/td[8]/div/div/div/button[1]',
+                "Editar contrato"
+            )
+            time.sleep(PAUSA_MEDIA)
+
+            # Verificacao de pop-up de CPF
+            xpath_popup_cadastro = '/html/body/ngb-modal-window/div/div/foco-confirm-modal'
+            ja_esta_em_pagamentos = False
+
+            if self.elemento_existe(By.XPATH, xpath_popup_cadastro, timeout=8):
+                self.escrever_log("⚠️ Pop-up de cadastro pendente detectado -> Caminho secundario")
+                self.clicar_seguro(By.XPATH, f'{xpath_popup_cadastro}/div[3]/button[2]', "Botao 'Sim'")
+                time.sleep(PAUSA_MEDIA)
+
+                for i in range(1, 5):
+                    btn_xpath = '/html/body/foco-app/div[1]/foco-rent-agreement-edit/div/div[3]/div/div/div[2]/button'
+                    if i == 2:
+                        btn_xpath += '[3]'
+                    elif i >= 3:
+                        btn_xpath += '[2]'
+                    self.clicar_seguro(By.XPATH, btn_xpath, f"Avancar {i}/4")
+                    time.sleep(PAUSA_MEDIA)
+
+                ja_esta_em_pagamentos = True
+                self.escrever_log("✅ Caminho secundario concluido (ja na aba Pagamentos)")
+            else:
+                self.escrever_log("✅ Sem pop-up. Caminho normal.")
+
+            if not ja_esta_em_pagamentos:
+                self.escrever_log(f"⏳ Aguardando a aba Pagamentos ficar realmente clicavel (ate {TIMEOUT_PAGAMENTOS}s)...")
+                self.clicar_seguro(
+                    By.XPATH,
+                    XPATH_ABA_PAGAMENTOS,
+                    "Aba Pagamentos",
+                    timeout=TIMEOUT_PAGAMENTOS
+                )
+                time.sleep(PAUSA_MEDIA)
+
+            # Preenchimento (Boleto + Data + Valor)
+            self.clicar_seguro(
+                By.XPATH,
+                '/html/body/foco-app/div[1]/foco-rent-agreement-edit/div/div[2]/div[6]/foco-rent-agreement-payment/div/div[2]/div/div[2]/div[1]/div[1]/button[4]',
+                "Boleto"
+            )
+            time.sleep(PAUSA_CURTA)
+
+            self.digitar_seguro(
+                By.XPATH,
+                '/html/body/foco-app/div[1]/foco-rent-agreement-edit/div/div[2]/div[6]/foco-rent-agreement-payment/div/div[2]/div/div[2]/div[6]/div/div[1]/foco-form-date/div/foco-date/div/input[1]',
+                self.data_repasse_var.get(),
+                "Data"
+            )
+            time.sleep(PAUSA_CURTA)
+
+            self.digitar_seguro(
+                By.XPATH,
+                '/html/body/foco-app/div[1]/foco-rent-agreement-edit/div/div[2]/div[6]/foco-rent-agreement-payment/div/div[2]/div/div[2]/div[6]/div/div[2]/foco-form-input/div/div[1]/input',
+                valor_str,
+                "Valor"
+            )
+            time.sleep(PAUSA_MEDIA)
+
+            # Efetuar pagamento (tenta XPATH_EFETUAR_PAGAMENTO div[16] com fallback div[15])
+            try:
+                self.clicar_seguro(By.XPATH, XPATH_EFETUAR_PAGAMENTO, "Efetuar pagamento", timeout=12)
+            except Exception:
+                self.clicar_seguro(
+                    By.XPATH,
+                    '/html/body/foco-app/div[1]/foco-rent-agreement-edit/div/div[2]/div[6]/foco-rent-agreement-payment/div/div[2]/div/div[2]/div[15]/button',
+                    "Efetuar pagamento (fallback)"
+                )
+            time.sleep(PAUSA_MEDIA)
+
+            self.clicar_seguro(
+                By.XPATH,
+                '/html/body/foco-app/div[1]/foco-rent-agreement-edit/div/div[3]/div/div/div[2]/button[2]',
+                "Concluir"
+            )
+            time.sleep(PAUSA_MEDIA)
+
+            self.clicar_seguro(
+                By.XPATH,
+                '/html/body/ngb-modal-window/div/div/foco-confirm-modal/div[3]/button[2]',
+                "Atualizar contrato"
+            )
+            time.sleep(PAUSA_MEDIA)
+
+            fechar_xpath = '/html/body/ngb-modal-window/div/div/foco-reservation-created/div[3]/button'
+            if self.elemento_existe(By.XPATH, fechar_xpath, timeout=12):
+                self.clicar_seguro(By.XPATH, fechar_xpath, "Fechar")
+                time.sleep(PAUSA_MEDIA)
+                self.escrever_log(f"✅ Repasse concluido e modal fechado com sucesso -> {contrato}")
+                try:
+                    self.preparar_tela_contratos_para_proximo_loop()
+                except Exception as e:
+                    self.escrever_log(f"⚠️ Repasse ja confirmado, mas o retorno para contratos falhou: {e}")
+                return True
+            else:
+                self.escrever_log("⚠️ Modal de sucesso nao apareceu. Tentando fluxo de descarte...")
+                self.descartar_evento_e_ir_para_contratos()
+                return False
+
+        except Exception as e:
+            self.escrever_log(f"❌ Falha critica no lancamento de {contrato}: {e}")
+            return False
+
     def abrir_edicao_contrato_direta(self, contrato):
         url_edicao = montar_url_edicao_contrato(contrato)
         self.escrever_log(f"Abrindo edicao direta do contrato {contrato}: {url_edicao}")
@@ -1476,28 +1610,86 @@ class AppRepasse:
 
     def abrir_coral(self, relogin=False):
         try:
+            if relogin and self.driver is not None:
+                try:
+                    self.driver.quit()
+                except Exception:
+                    pass
+                self.driver = None
+            if relogin and self.chrome_proc is not None and self.chrome_proc.poll() is None:
+                try:
+                    self.chrome_proc.terminate()
+                except Exception:
+                    pass
+                self.chrome_proc = None
+
             if self.driver is None:
+                browser_exe = _find_local_browser_executable()
+                debug_port = _find_free_local_port()
+                profile_dir = Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir())) / "SistemaFOCO" / "coral_browser_profile"
+                profile_dir.mkdir(parents=True, exist_ok=True)
+                cmd = [
+                    browser_exe,
+                    f"--remote-debugging-port={debug_port}",
+                    f"--user-data-dir={profile_dir}",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--start-maximized",
+                    "--new-window",
+                    URL_CORAL_LOGIN,
+                ]
+                self.escrever_log("Abrindo Chrome local para login no Coral (modo cliques)...")
+                self.chrome_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.escrever_log("Faca o login no Chrome se solicitado; assim que entrar, o robo assume automaticamente.")
+
+                deadline = time.monotonic() + HUMAN_CHECK_AUTH_TIMEOUT_SECONDS
+                logged_in = False
+                while time.monotonic() < deadline:
+                    self.verificar_controle_execucao()
+                    if self.chrome_proc.poll() is not None:
+                        raise RuntimeError("Navegador fechado antes da conclusao do login no Coral.")
+                    try:
+                        resp = requests.get(f"http://127.0.0.1:{debug_port}/json/list", timeout=1.5)
+                        if resp.status_code == 200:
+                            for page in resp.json():
+                                if not isinstance(page, dict) or page.get("type") != "page":
+                                    continue
+                                url = str(page.get("url") or "")
+                                if "coral.aluguefoco.com.br" in url.lower() and "/login" not in url.lower():
+                                    logged_in = True
+                                    break
+                            if logged_in:
+                                break
+                    except Exception:
+                        pass
+                    time.sleep(0.5)
+
+                if not logged_in:
+                    raise RuntimeError("Tempo esgotado aguardando login no Coral.")
+
+                time.sleep(1.0)
                 options = Options()
-                if self.modo_invisivel.get():
-                    options.add_argument("--headless=new")
-                    options.add_argument("--window-size=1920,1080")
-                    options.add_argument("--disable-gpu")
-                    options.add_argument("--no-sandbox")
-                    options.add_argument("--disable-dev-shm-usage")
-                else:
-                    options.add_argument("--start-maximized")
-                self.driver = webdriver.Chrome(options=options)
+                options.add_experimental_option("debuggerAddress", f"127.0.0.1:{debug_port}")
+                try:
+                    self.driver = webdriver.Chrome(options=options)
+                except Exception:
+                    from selenium.webdriver.chrome.service import Service as ChromeService
+                    from webdriver_manager.chrome import ChromeDriverManager
+                    self.driver = webdriver.Chrome(service=ChromeService(ChromeDriverManager().install()), options=options)
 
-            self.driver.get(URL_CORAL_LOGIN)
-            time.sleep(PAUSA_MEDIA)
-
-            self.digitar_seguro(By.XPATH, '/html/body/foco-app/div[1]/foco-login/div/div/div/div/div[2]/form/div[1]/input', self.usuario.get(), "Usuário login")
-            self.digitar_seguro(By.XPATH, '/html/body/foco-app/div[1]/foco-login/div/div/div/div/div[2]/form/div[2]/input', self.senha.get(), "Senha login")
-            self.clicar_seguro(By.XPATH, '/html/body/foco-app/div[1]/foco-login/div/div/div/div/div[2]/form/button', "Botão Entrar")
+                try:
+                    for handle in self.driver.window_handles:
+                        self.driver.switch_to.window(handle)
+                        if "coral.aluguefoco.com.br" in str(self.driver.current_url or "").lower():
+                            break
+                except Exception:
+                    pass
 
             self.preparar_tela_contratos_para_proximo_loop()
-            self.escrever_log("✅ Coral pronto para lançamentos.")
+            self.escrever_log("✅ Coral pronto para lancamentos (modo cliques).")
             return True
+        except ParadaSolicitada:
+            raise
         except Exception as e:
             self.escrever_log(f"❌ Erro ao abrir o Coral: {e}")
             return False
