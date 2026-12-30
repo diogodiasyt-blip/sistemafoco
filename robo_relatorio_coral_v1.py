@@ -418,6 +418,7 @@ def authenticate_coral_in_browser(
     log=lambda message: None,
     should_stop=lambda: False,
     timeout_seconds: int = HUMAN_CHECK_AUTH_TIMEOUT_SECONDS,
+    previous_token: str = "",
 ) -> dict[str, object]:
     """Abre o Chrome real do Windows (sem Selenium/chromedriver durante o login) para o operador
     fazer o login normalmente no Coral; assim que sair da tela /login, captura o token Bearer
@@ -532,23 +533,32 @@ def authenticate_coral_in_browser(
                     return value.strip('"')
             return None
 
+        prev_tok = str(previous_token or "").strip()
         captured_token = None
-        # 1) Tenta ler direto do storage ou cookies (todos os dominios via CDP)
-        for _ in range(5):
+        cleared_expired = False
+        read_deadline = time.monotonic() + (max(30, int(timeout_seconds)) if prev_tok else 6)
+        # 1) Tenta ler direto do storage ou cookies (ignorando previous_token se expirou)
+        while time.monotonic() < read_deadline:
             if should_stop():
                 raise ReportCancelled("Execucao interrompida pelo usuario.")
             try:
                 raw_token = driver.execute_script(_READ_CAPTURED_TOKEN_JS)
-                if isinstance(raw_token, str) and len(raw_token.strip()) > 15:
-                    captured_token = raw_token.strip()
-                    break
-                cookie_token = _extract_token_from_cookies(_get_all_browser_cookies())
-                if cookie_token:
-                    captured_token = cookie_token
-                    break
+                cand = raw_token.strip() if isinstance(raw_token, str) and len(raw_token.strip()) > 15 else None
+                if not cand:
+                    cand = _extract_token_from_cookies(_get_all_browser_cookies())
+                if cand:
+                    if prev_tok and cand == prev_tok:
+                        if not cleared_expired:
+                            cleared_expired = True
+                            log("Sessao antiga expirada no navegador. Redirecionando para novo login...")
+                            driver.execute_script("try { window.localStorage.removeItem('user'); } catch(e) {}")
+                            driver.get(URL_CORAL)
+                    else:
+                        captured_token = cand
+                        break
             except Exception:
                 pass
-            time.sleep(0.35)
+            time.sleep(0.4)
 
         # 2) Se o storage estiver criptografado/em memoria, captura o header Authorization ao abrir /relatorios ja autenticado
         if not captured_token:
@@ -688,7 +698,7 @@ def download_coral_report_api(start_date, end_date, download_dir, *, login=None,
         except (ValueError, KeyError, TypeError):
             raise RuntimeError("Coral API: resposta JSON invalida ou sem data.") from None
 
-    def resolve_auth(session, force_fresh: bool = False) -> tuple[str, dict[str, str]]:
+    def resolve_auth(session, force_fresh: bool = False, previous_token: str = "") -> tuple[str, dict[str, str]]:
         if not force_fresh and isinstance(session_cache, dict):
             cached_token = session_cache.get("token")
             if isinstance(cached_token, str) and cached_token.strip():
@@ -718,12 +728,10 @@ def download_coral_report_api(start_date, end_date, download_dir, *, login=None,
 
         if _is_human_check_response(auth_response) and callable(interactive_auth):
             log("Coral API solicitou verificacao humana (CAPTCHA). Iniciando login assistido no Chrome...")
-            browser_session = interactive_auth(
-                login=login,
-                password=password,
-                log=log,
-                should_stop=should_stop,
-            )
+            ia_kwargs = dict(login=login, password=password, log=log, should_stop=should_stop)
+            if previous_token:
+                ia_kwargs["previous_token"] = previous_token
+            browser_session = interactive_auth(**ia_kwargs)
             token = browser_session.get("token") if isinstance(browser_session, dict) else None
             if not isinstance(token, str) or not token.strip():
                 raise RuntimeError("Login assistido no navegador nao retornou token valido.")
@@ -750,8 +758,9 @@ def download_coral_report_api(start_date, end_date, download_dir, *, login=None,
         # Se o token em cache expirou (401/403), renova sessao uma vez automaticamente
         if gen_response.status_code in (401, 403) and isinstance(session_cache, dict) and session_cache.get("token"):
             log("Coral API: sessao anterior expirou. Renovando autenticacao...")
+            expired_tok = str(session_cache.get("token") or "")
             session_cache.clear()
-            token, extra_headers = resolve_auth(session, force_fresh=True)
+            token, extra_headers = resolve_auth(session, force_fresh=True, previous_token=expired_tok)
             headers = {**extra_headers, "Accept": "application/json", "Authorization": f"Bearer {token}"}
             gen_response = request(
                 session,
